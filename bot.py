@@ -28,6 +28,7 @@ from aiogram import Bot, Dispatcher, types, F
 from aiogram.dispatcher.middlewares.base import BaseMiddleware
 from aiogram.enums import ContentType
 from aiogram.exceptions import (
+    TelegramAPIError,
     TelegramBadRequest,
     TelegramForbiddenError,
     TelegramNetworkError,
@@ -175,11 +176,9 @@ waiting_broadcast: set[int] = set()
 # Менеджер вводит курс рублей за 1 бат.
 waiting_rate: set[int] = set()
 
-# Ожидаем от менеджера ручное время поездки для заказов с доставкой.
-# Ключ — message_id вопроса бота менеджеру. Это позволяет корректно
-# обрабатывать несколько заказов подряд через Telegram ForceReply.
-pending_delivery_prompts: dict[int, dict] = {}
-pending_delivery_by_order: dict[str, int] = {}
+# Только заказы, для которых менеджер сам нажал «Установить время».
+# Используется, если Telegram прислал число без reply_to_message.
+selected_delivery_orders: set[str] = set()
 
 
 # Подготовленное сообщение для рассылки.
@@ -637,6 +636,7 @@ async def init_database() -> None:
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS prep_minutes INTEGER;
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS route_minutes INTEGER;
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS estimated_minutes INTEGER;
+            ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_request_message_id BIGINT;
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_receipt_received_at TIMESTAMPTZ;
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_receipt_file_id TEXT;
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_receipt_type TEXT;
@@ -1228,20 +1228,19 @@ async def calculate_and_store_eta(order_number: str, data: dict, items: list[dic
     point = extract_destination_coordinates(data)
 
     route = 0
-    route_found = fulfillment == "PICKUP"
-    pending_delivery = fulfillment == "DELIVERY"
-    total = prep
 
-    # На кухонный/курьерский экран отправляем именно время готовки.
     await send_order_to_screens(order_number, prep, items, data.get("cutlery"))
 
     if db_pool:
-        await db_pool.execute(
+        # Повторный вызов сайта не должен сбрасывать уже сообщённое клиенту время.
+        row = await db_pool.fetchrow(
             """
             UPDATE orders SET fulfillment_type=$2, customer_latitude=COALESCE($3,customer_latitude),
               customer_longitude=COALESCE($4,customer_longitude), cutlery=COALESCE($5,cutlery),
-              prep_minutes=$6, route_minutes=$7, estimated_minutes=$8
-            WHERE order_number=$1
+              prep_minutes=$6, route_minutes=CASE WHEN $2='PICKUP' THEN 0 ELSE NULL END,
+              estimated_minutes=$6
+            WHERE order_number=$1 AND COALESCE(route_minutes,0)=0
+            RETURNING fulfillment_type, prep_minutes, route_minutes
             """,
             order_number,
             fulfillment,
@@ -1249,23 +1248,30 @@ async def calculate_and_store_eta(order_number: str, data: dict, items: list[dic
             point[1] if point else None,
             data.get("cutlery") if isinstance(data.get("cutlery"), bool) else None,
             prep,
-            0 if fulfillment == "PICKUP" else None,
-            total,
         )
+        if row is None:
+            row = await db_pool.fetchrow(
+                "SELECT fulfillment_type, prep_minutes, route_minutes FROM orders WHERE order_number=$1",
+                order_number,
+            )
+        if row:
+            fulfillment = row["fulfillment_type"]
+            prep = safe_int(row["prep_minutes"], prep)
+            route = safe_int(row["route_minutes"], 0)
 
     return {
         "prep": prep,
         "route": route,
-        "total": total,
+        "total": prep + route,
         "fulfillment": fulfillment,
-        "route_found": route_found,
-        "pending_delivery": pending_delivery,
+        "route_found": fulfillment == "PICKUP" or route > 0,
+        "pending_delivery": fulfillment == "DELIVERY" and route == 0,
     }
 
 
 def eta_customer_line(info: dict) -> str:
     if info.get("fulfillment") == "PICKUP":
-        return f"Расчётное время приготовления: {safe_int(info.get('prep'), 0)} мин."
+        return f"Время приготовления: {safe_int(info.get('prep'), 0)} мин."
 
     if info.get("pending_delivery"):
         return "Время доставки уточняем у менеджера. Я сообщу его отдельным сообщением."
@@ -1279,184 +1285,155 @@ def eta_customer_line(info: dict) -> str:
     return "Время доставки уточняется у менеджера."
 
 
-async def ask_manager_delivery_minutes(
-    order_number: str,
-    telegram_id: int,
-    prep_minutes: int,
-) -> None:
-    """Просит менеджера вручную указать минуты поездки для DELIVERY."""
-    number = safe_str(order_number, "").strip().upper()
-    if not number or not telegram_id:
-        return
-
-    # Не создаём второй вопрос для того же заказа, пока первый ещё ожидает ответ.
-    existing_prompt_id = pending_delivery_by_order.get(number)
-    if existing_prompt_id and existing_prompt_id in pending_delivery_prompts:
-        return
-
-    # Если время уже было сохранено ранее, повторно менеджера не спрашиваем.
-    if db_pool:
-        existing = await db_pool.fetchrow(
+async def ask_manager_delivery_minutes(order_id: int, prep_minutes: int) -> None:
+    async with db_pool.acquire() as conn, conn.transaction():
+        number = await conn.fetchval(
             """
-            SELECT route_minutes, prep_minutes
-            FROM orders
-            WHERE upper(order_number)=$1
-            ORDER BY created_at DESC
-            LIMIT 1
+            SELECT order_number FROM orders
+            WHERE id=$1 AND fulfillment_type='DELIVERY' AND status <> 'cancelled'
+              AND COALESCE(route_minutes,0)=0 AND delivery_request_message_id IS NULL
+            FOR UPDATE
             """,
-            number,
+            order_id,
         )
-        if existing and safe_int(existing["route_minutes"], 0) > 0:
+        if not number:
             return
-        if existing and safe_int(existing["prep_minutes"], 0) > 0:
-            prep_minutes = safe_int(existing["prep_minutes"], prep_minutes)
 
-    prompt = await bot.send_message(
-        ADMIN_CHAT_ID,
-        (
-            f"🚚 Заказ {number}\n"
-            "Сколько времени на доставку?\n"
-            "Ответьте числом, например 20."
-        ),
-        reply_markup=types.ForceReply(
-            selective=True,
-            input_field_placeholder="20",
-        ),
+        kb = InlineKeyboardBuilder()
+        kb.button(text="Установить время", callback_data=f"delivery_time:{order_id}")
+        card = await bot.send_message(
+            ADMIN_CHAT_ID,
+            f"🚚 Укажите время доставки для заказа {number}.",
+            reply_markup=kb.as_markup(),
+        )
+        await conn.execute(
+            """
+            UPDATE orders SET delivery_request_message_id=$2, prep_minutes=COALESCE(prep_minutes,$3)
+            WHERE id=$1
+            """,
+            order_id, card.message_id, prep_minutes,
+        )
+
+
+DELIVERY_INPUT_PREFIX = "Введите время в пути в минутах (от 1 до 240).\nЗаказ "
+
+
+async def prompt_delivery_input(message: types.Message, number: str) -> None:
+    await message.answer(
+        f"{DELIVERY_INPUT_PREFIX}{number}",
+        reply_markup=types.ForceReply(force_reply=True, input_field_placeholder="Например, 20"),
     )
 
-    pending_delivery_prompts[prompt.message_id] = {
-        "order_number": number,
-        "telegram_id": int(telegram_id),
-        "prep_minutes": max(1, safe_int(prep_minutes, 1)),
-    }
-    pending_delivery_by_order[number] = prompt.message_id
+
+@dp.callback_query(F.data.startswith("delivery_time:"))
+async def begin_delivery_input(call: types.CallbackQuery) -> None:
+    if not is_admin(call.from_user.id) or not call.message or call.message.chat.id != ADMIN_CHAT_ID:
+        await call.answer("Недостаточно прав", show_alert=True)
+        return
+
+    order_id = safe_int(call.data.partition(":")[2], 0)
+    number = await db_pool.fetchval(
+        """
+        SELECT order_number FROM orders
+        WHERE id=$1 AND delivery_request_message_id=$2 AND fulfillment_type='DELIVERY'
+          AND status <> 'cancelled' AND COALESCE(route_minutes,0)=0
+        """,
+        order_id, call.message.message_id,
+    )
+    if not number:
+        await call.answer("Для этого заказа ввод времени уже закрыт.", show_alert=True)
+        return
+
+    await call.answer()
+    await prompt_delivery_input(call.message, number)
+    selected_delivery_orders.add(number)
 
 
-async def handle_manager_delivery_minutes_reply(
-    message: types.Message,
-) -> bool:
-    """Обрабатывает ответ менеджера на вопрос «Сколько времени на доставку?»."""
-    if not message.text:
+async def handle_manager_delivery_minutes_reply(message: types.Message) -> bool:
+    if message.chat.id != ADMIN_CHAT_ID:
         return False
 
-    info = None
-    prompt_id = None
-
+    minutes = re.fullmatch(
+        r"\s*([0-9]{1,3})\s*(?:мин(?:\.|ут(?:а|ы)?)?)?\s*", message.text or "", re.I
+    )
     reply = message.reply_to_message
     if reply:
-        prompt_id = int(reply.message_id)
-        info = pending_delivery_prompts.get(prompt_id)
+        if not reply.from_user or reply.from_user.id != bot.id:
+            return False
+        # Обрабатываем только ответ на наш вопрос, в том числе после перезапуска.
+        text = reply.text or ""
+        if text.startswith(DELIVERY_INPUT_PREFIX):
+            number = text[len(DELIVERY_INPUT_PREFIX):]
+        else:
+            # Поддерживаем ещё не обработанные вопросы предыдущей версии бота.
+            prompt = re.fullmatch(
+                r"🚚 Заказ (SM-[0-9]+)\nСколько времени на доставку\?\nОтветьте числом, например 20\.",
+                text,
+            )
+            if not prompt:
+                return False
+            number = prompt.group(1)
+    else:
+        if not minutes or not selected_delivery_orders or any(
+            ADMIN_CHAT_ID in state for state in (waiting_rate, waiting_reply, waiting_bonus, waiting_broadcast)
+        ):
+            return False
+        if len(selected_delivery_orders) > 1:
+            await message.answer("Открыто несколько заказов. Ответьте на вопрос с номером нужного заказа.")
+            return True
+        number = next(iter(selected_delivery_orders))
 
-        # После рестарта бота память могла очиститься. Восстанавливаем заказ
-        # по номеру из текста исходного ForceReply-сообщения.
-        if info is None:
-            reply_text = safe_str(reply.text, "")
-            match = re.search(r"\b(SM-[0-9]+)\b", reply_text, flags=re.I)
-            if match and db_pool:
-                number = match.group(1).upper()
-                row = await db_pool.fetchrow(
-                    """
-                    SELECT telegram_id, prep_minutes
-                    FROM orders
-                    WHERE upper(order_number)=$1
-                    ORDER BY created_at DESC
-                    LIMIT 1
-                    """,
-                    number,
-                )
-                if row:
-                    info = {
-                        "order_number": number,
-                        "telegram_id": int(row["telegram_id"]),
-                        "prep_minutes": max(1, safe_int(row["prep_minutes"], 1)),
-                    }
-
-    # ForceReply обычно даёт reply_to_message. Если Telegram-клиент прислал
-    # просто число и ожидается ровно один заказ — тоже принимаем его.
-    if info is None and admin_id_not_waiting_rate(message.from_user.id):
-        live = [
-            (pid, value)
-            for pid, value in pending_delivery_prompts.items()
-            if value
-        ]
-        if len(live) == 1:
-            prompt_id, info = live[0]
-
-    if info is None:
-        return False
-
-    match = re.fullmatch(
-        r"\s*([0-9]{1,3})\s*(?:мин(?:\.|ут(?:а|ы)?)?)?\s*",
-        message.text,
-        flags=re.I,
-    )
-    if not match:
-        await message.answer(
-            "Введите только время доставки в минутах. Например: 20"
-        )
+    delivery_minutes = int(minutes.group(1)) if minutes else 0
+    if not 1 <= delivery_minutes <= 240:
+        await prompt_delivery_input(message, number)
         return True
 
-    delivery_minutes = int(match.group(1))
-    if delivery_minutes < 1 or delivery_minutes > 240:
-        await message.answer(
-            "Введите время доставки от 1 до 240 минут."
-        )
-        return True
-
-    number = safe_str(info.get("order_number"), "").strip().upper()
-    telegram_id = safe_int(info.get("telegram_id"), 0)
-    prep_minutes = max(1, safe_int(info.get("prep_minutes"), 1))
-
-    # Важно: никаких +10 минут к доставке здесь нет.
-    total_minutes = prep_minutes + delivery_minutes
-
-    if db_pool:
-        await db_pool.execute(
-            """
-            UPDATE orders
-            SET route_minutes=$2,
-                estimated_minutes=$3
-            WHERE upper(order_number)=$1
-            """,
-            number,
-            delivery_minutes,
-            total_minutes,
-        )
-
-    if telegram_id:
-        try:
-            await bot.send_message(
-                telegram_id,
-                (
+    try:
+        # Одновременные ответы обрабатываются один раз. При ошибке отправки
+        # транзакция откатится и менеджер сможет повторить ввод.
+        async with db_pool.acquire() as conn, conn.transaction():
+            order = await conn.fetchrow(
+                """
+                UPDATE orders SET route_minutes=$2, estimated_minutes=COALESCE(prep_minutes,1)+$2
+                WHERE order_number=$1 AND fulfillment_type='DELIVERY' AND status <> 'cancelled'
+                  AND COALESCE(route_minutes,0)=0
+                RETURNING telegram_id, prep_minutes, estimated_minutes, delivery_request_message_id
+                """,
+                number, delivery_minutes,
+            )
+            if order:
+                prep = safe_int(order["prep_minutes"], 1)
+                total = order["estimated_minutes"]
+                await bot.send_message(
+                    order["telegram_id"],
                     f"🚚 Заказ {number}\n"
-                    f"Расчётное время доставки: {total_minutes} мин.\n"
-                    f"Готовка: {prep_minutes} мин. + доставка: {delivery_minutes} мин.\n\n"
+                    f"Расчётное время доставки: {total} мин.\n"
+                    f"Время приготовления: {prep} мин.\n"
+                    f"Время в пути: {delivery_minutes} мин.\n\n"
                     "Но мы постараемся как можно быстрее. "
-                    "Как курьер будет выезжать, я вам сообщу."
-                ),
-            )
-        except Exception:
-            logger.exception(
-                "Не удалось отправить клиенту ручной ETA: %s",
-                number,
-            )
+                    "Как курьер будет выезжать, я вам сообщу.",
+                )
+    except (TelegramAPIError, asyncio.TimeoutError):
+        logger.exception("Не удалось отправить клиенту время доставки: %s", number)
+        await message.answer(f"⚠️ Не удалось отправить время клиенту по заказу {number}. Повторите ввод.")
+        await prompt_delivery_input(message, number)
+        return True
 
-    if prompt_id is not None:
-        pending_delivery_prompts.pop(prompt_id, None)
-    pending_delivery_by_order.pop(number, None)
+    selected_delivery_orders.discard(number)
+    if not order:
+        await message.answer(f"Для заказа {number} ввод времени уже закрыт.")
+        return True
 
-    await message.answer(
-        (
-            f"✅ Заказ {number}: время доставки сохранено.\n"
-            f"Готовка {prep_minutes} + доставка {delivery_minutes} = "
-            f"{total_minutes} мин."
-        )
-    )
+    if order["delivery_request_message_id"]:
+        try:
+            await bot.edit_message_text(
+                chat_id=ADMIN_CHAT_ID, message_id=order["delivery_request_message_id"],
+                text=f"✅ Заказ {number}. Время в пути: {delivery_minutes} мин.",
+            )
+        except (TelegramAPIError, asyncio.TimeoutError):
+            logger.warning("Не удалось обновить кнопку заказа %s", number)
+    await message.answer(f"✅ Клиенту отправлено время по заказу {number}: {total} мин.")
     return True
-
-
-def admin_id_not_waiting_rate(admin_id: int) -> bool:
-    return admin_id not in waiting_rate
 
 
 async def latest_pending_promptpay_order(telegram_id: int):
@@ -5284,7 +5261,8 @@ async def cmd_cancel(
 
     admin_id = message.from_user.id
 
-    cancelled = False
+    cancelled = bool(selected_delivery_orders)
+    selected_delivery_orders.clear()
 
     if admin_id in waiting_reply:
         waiting_reply.pop(
@@ -5858,7 +5836,12 @@ async def handle_order(
         eta_info = await calculate_and_store_eta(order_number, data, order_items)
     except Exception:
         logger.exception("ETA/screen automation failed")
-        eta_info = {"prep": preparation_minutes(order_items), "route": 0, "total": preparation_minutes(order_items), "fulfillment": order_fulfillment(data), "route_found": False}
+        fulfillment = order_fulfillment(data)
+        eta_info = {
+            "prep": preparation_minutes(order_items),
+            "fulfillment": fulfillment,
+            "pending_delivery": fulfillment == "DELIVERY",
+        }
 
     # --------------------------------------------------------
     # СООБЩЕНИЕ КЛИЕНТУ
@@ -5928,16 +5911,11 @@ async def handle_order(
         f"{total} ฿"
     )
 
-    await message.answer(
-        client_text,
-        reply_markup=start_keyboard(
-            user
-        ),
-    )
-
-    KEYBOARD_SHOWN_USERS.add(
-        client_id
-    )
+    try:
+        await message.answer(client_text, reply_markup=start_keyboard(user))
+        KEYBOARD_SHOWN_USERS.add(client_id)
+    except (TelegramAPIError, asyncio.TimeoutError):
+        logger.exception("Не удалось отправить клиенту подтверждение заказа %s", order_number)
 
     # --------------------------------------------------------
     # СООБЩЕНИЕ МЕНЕДЖЕРУ
@@ -6042,9 +6020,7 @@ async def handle_order(
     if eta_info.get("pending_delivery"):
         try:
             await ask_manager_delivery_minutes(
-                order_number,
-                client_id,
-                safe_int(eta_info.get("prep"), 1),
+                saved_order_id, safe_int(eta_info.get("prep"), 1),
             )
         except Exception:
             logger.exception(
@@ -6992,9 +6968,7 @@ async def http_website_order(request: web.Request) -> web.Response:
     if eta.get("pending_delivery"):
         try:
             await ask_manager_delivery_minutes(
-                order_number,
-                telegram_id,
-                safe_int(eta.get("prep"), 1),
+                row["id"], safe_int(eta.get("prep"), 1),
             )
         except Exception:
             logger.exception(
