@@ -133,6 +133,9 @@ LOYALTY_SETTLE_URL = f"{WEBAPP_URL}/api/loyalty/settle"
 # чтобы устаревшая переменная не отправляла заказы на старый туннель.
 NGROK_PRINTER_BASE_URL = "https://pseudosocially-tiddly-alysia.ngrok-free.dev"
 PRINT_URL = NGROK_PRINTER_BASE_URL + "/order"
+# Заказы сайта могут идти через настроенный на Railway защищённый /order.
+WEBSITE_PRINT_URL = os.getenv("PRINT_URL", "").strip()
+RECEIPT_SECRET = os.getenv("RECEIPT_SECRET", "").strip()
 
 # Старый рабочий маршрут стикеров чековой программы.
 GRAB_RECEIVER_URL = NGROK_PRINTER_BASE_URL
@@ -641,6 +644,14 @@ async def init_database() -> None:
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_receipt_type TEXT;
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_reminder_sent_at TIMESTAMPTZ;
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS tracking_url TEXT;
+
+            CREATE TABLE IF NOT EXISTS smoke_web_order_jobs (
+                order_id BIGINT PRIMARY KEY REFERENCES orders(id) ON DELETE CASCADE,
+                latitude DOUBLE PRECISION,
+                longitude DOUBLE PRECISION,
+                delivery_district TEXT,
+                started_at TIMESTAMPTZ
+            );
 
             CREATE TABLE IF NOT EXISTS ai_knowledge (
                 id BIGSERIAL PRIMARY KEY,
@@ -2582,7 +2593,8 @@ async def build_print_payload_from_database(
             """
             SELECT
                 id,
-                order_number,
+                order_number, source, telegram_id, guest_contact, fulfillment_type, address_plain,
+                customer_latitude, customer_longitude,
                 customer_name,
                 phone,
                 address,
@@ -2686,6 +2698,17 @@ async def build_print_payload_from_database(
     )
 
     return {
+        **({
+            "source": "website",
+            "telegram_id": order_row["telegram_id"],
+            "guest_contact": order_row["guest_contact"],
+            "fulfillment_type": order_row["fulfillment_type"],
+            "address_plain": safe_str(order_row["address_plain"]),
+            "location": {"lat": order_row["customer_latitude"], "lng": order_row["customer_longitude"]}
+                if order_row["customer_latitude"] is not None else None,
+            "order_date": safe_str(order_row["order_date"]),
+            "bonusUsed": safe_int(order_row["bonus_used"]),
+        } if order_row["source"] == "website" else {}),
         "order_number": order_number,
         "orderNumber": order_number,
         "order_no": order_number,
@@ -2825,25 +2848,28 @@ async def send_payload_to_receipt_program(
     ситуации создаёт дубль. Если отправка не подтверждена, менеджер получает
     предупреждение и может нажать ручную кнопку повторной отправки чека.
     """
-    timeout = aiohttp.ClientTimeout(
-        total=timeout_seconds
-    )
+    timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+    configured_receiver = print_payload.get("source") == "website" and WEBSITE_PRINT_URL
+    endpoint = configured_receiver or PRINT_URL
+    if not urlsplit(endpoint).path.strip("/"):
+        parts = urlsplit(endpoint)
+        endpoint = urlunsplit((parts.scheme, parts.netloc, "/order", parts.query, ""))
+    headers = {"X-Receipt-Secret": RECEIPT_SECRET} if configured_receiver and RECEIPT_SECRET else {}
 
     try:
-        async with aiohttp.ClientSession(
-            timeout=timeout
-        ) as session:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.post(
-                PRINT_URL,
-                json=print_payload,
+                endpoint, json=print_payload, headers=headers, allow_redirects=False,
             ) as response:
                 response_text = await response.text()
 
                 if 200 <= response.status < 300:
-                    return (
-                        response.status,
-                        response_text,
-                    )
+                    body = response_text.lstrip()
+                    if body.startswith("<"):
+                        raise RuntimeError("Вместо ответа чековой программы получена HTML-страница")
+                    if body.startswith("{") and json.loads(body).get("ok") is False:
+                        raise RuntimeError("Чековая программа отклонила заказ")
+                    return response.status, response_text
 
                 raise RuntimeError(
                     (
@@ -7025,20 +7051,59 @@ async def http_website_order(request: web.Request) -> web.Response:
     if not order_number or telegram_id == 0 or not db_pool:
         return web.json_response({"ok": False, "error": "INVALID_ORDER"}, status=400)
     row = await db_pool.fetchrow(
-        """SELECT id, total, guest_contact FROM orders WHERE order_number=$1
+        """SELECT id FROM orders WHERE order_number=$1 AND source='website'
            AND telegram_id IS NOT DISTINCT FROM $2::bigint
            AND (telegram_id IS NOT NULL OR guest_contact IS NOT NULL) LIMIT 1""",
         order_number, telegram_id,
     )
     if not row:
         return web.json_response({"ok": False, "error": "ORDER_NOT_FOUND"}, status=404)
-    items_raw = data.get("items") or []
-    items = []
-    if isinstance(items_raw, list):
-        for x in items_raw:
-            if isinstance(x, dict):
-                items.append({"name": safe_str(x.get("name")), "qty": max(1,safe_int(x.get("qty"),1)), "price": max(0,safe_int(x.get("price"),0)), "img": safe_str(x.get("img"))})
-    eta = await calculate_and_store_eta(order_number, data, items)
+    eta, delivered = await process_website_order(
+        row["id"], extract_destination_coordinates(data), data.get("delivery_district"), data.get("cutlery"),
+    )
+    return web.json_response({"ok": True, "order_number": order_number, "eta": eta, "printDelivered": delivered})
+
+
+async def receipt_review_alert(order_id: int, number: str) -> None:
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🧾 Отправить чек", callback_data=f"resend_receipt:{order_id}")
+    await bot.send_message(
+        ADMIN_CHAT_ID,
+        f"⚠️ Заказ {number}. Приём чека не подтверждён. Проверьте заказ в чековой программе. "
+        "Если его там нет, нажмите «Отправить чек».",
+        reply_markup=kb.as_markup(),
+    )
+
+
+async def process_website_order(
+    order_id: int, point: tuple[float, float] | None, district: str | None = None,
+    cutlery: bool | None = None,
+) -> tuple[dict, bool]:
+    # Первичная и ручная печать получают один и тот же полный заказ из БД.
+    data = await build_print_payload_from_database(order_id)
+    order_number = data["order_number"]
+    telegram_id = data["telegram_id"]
+    items = data["items"]
+    if point is not None:
+        data["location"] = {"lat": point[0], "lng": point[1]}
+    if district:
+        data["delivery_district"] = district
+    if isinstance(cutlery, bool):
+        data["cutlery"] = cutlery
+    try:
+        await send_payload_to_receipt_program(data, timeout_seconds=25)
+        delivered = True
+        logger.info("Website receipt accepted: %s", order_number)
+    except Exception:
+        logger.exception("Website receipt not confirmed: %s", order_number)
+        delivered = False
+
+    try:
+        eta = await calculate_and_store_eta(order_number, data, items)
+    except Exception:
+        logger.exception("Website order screens/ETA failed: %s", order_number)
+        eta = {"prep": preparation_minutes(items), "fulfillment": data["fulfillment_type"],
+               "pending_delivery": data["fulfillment_type"] == "DELIVERY"}
     if telegram_id is not None:
         try:
             await bot.send_message(telegram_id, f"📦 Ваш заказ {order_number} принят и уже готовится!\n{eta_customer_line(eta)}")
@@ -7048,7 +7113,7 @@ async def http_website_order(request: web.Request) -> web.Response:
     phone=safe_str(data.get("phone"), "")
     address=safe_str(data.get("address"), "")
     payment=normalized_payment(data.get("payment") or data.get("payMethod"))
-    total=max(0,safe_int(data.get("total"),safe_int(row["total"],0)))
+    total=data["total"]
     item_lines="\n".join(f"• {safe_str(x.get('name'))} ×{safe_int(x.get('qty'),1)}" for x in items) or "—"
     admin_text=(f"✅ <b>Новый заказ {html.escape(order_number)}</b>\n"
                 f"• Клиент: {html.escape(customer_name)}\n• Телефон: {html.escape(phone)}\n"
@@ -7057,16 +7122,16 @@ async def http_website_order(request: web.Request) -> web.Response:
                 + ("• Доставка: ожидает ответа менеджера\n" if eta.get("pending_delivery") else "") +
                 f"\n🍽 <b>Состав:</b>\n{html.escape(item_lines)}\n\n💰 <b>Итого:</b> {total} ฿")
     if telegram_id is None:
-        admin_text += f"\nWhatsApp / Telegram гостя: {html.escape(row['guest_contact'])}"
+        admin_text += f"\nWhatsApp / Telegram гостя: {html.escape(data.get('guest_contact') or '')}"
     try:
-        await send_order_to_admin(admin_text, telegram_id, int(row["id"]))
+        await send_order_to_admin(admin_text, telegram_id, order_id)
     except Exception:
         logger.exception("Website order manager notify failed")
 
     if eta.get("pending_delivery"):
         try:
             await ask_manager_delivery_minutes(
-                row["id"], safe_int(eta.get("prep"), 1),
+                order_id, safe_int(eta.get("prep"), 1),
             )
         except Exception:
             logger.exception(
@@ -7074,21 +7139,8 @@ async def http_website_order(request: web.Request) -> web.Response:
                 order_number,
             )
 
-    print_payload={
-        "order_number":order_number,"orderNumber":order_number,"order_no":order_number,"orderNo":order_number,
-        "name":customer_name,"phone":phone,"address":address,"delivery":max(0,safe_int(data.get("delivery"),0)),
-        "payment":payment,"items":items,"items_total":max(0,safe_int(data.get("items_total"),0)),
-        "discount_amount":max(0,safe_int(data.get("bonus_used"),0)),"discount_percent":0,"total":total,
-        "order_time":safe_str(data.get("order_time")),"order_when":safe_str(data.get("order_when")),"comment":safe_str(data.get("comment")),
-    }
-    try:
-        await send_payload_to_receipt_program(print_payload, timeout_seconds=7)
-    except Exception:
-        logger.exception("Website order print failed")
-        try:
-            await bot.send_message(ADMIN_CHAT_ID, f"⚠️ {order_number}: заказ принят, но чековая программа недоступна.")
-        except Exception:
-            pass
+    if not delivered:
+        await receipt_review_alert(order_id, order_number)
 
     # И здесь восстанавливаем старый отдельный вызов /grab для стикера.
     try:
@@ -7096,7 +7148,46 @@ async def http_website_order(request: web.Request) -> web.Response:
     except Exception:
         logger.exception("Website order sticker failed: %s", order_number)
 
-    return web.json_response({"ok": True, "order_number": order_number, "eta": eta})
+    return eta, delivered
+
+
+async def process_next_website_job() -> bool:
+    # Claim before any network call. An interrupted attempt needs review:
+    # a printer can print successfully even when its HTTP reply is lost.
+    job = await db_pool.fetchrow(
+        """
+        WITH candidate AS (
+            SELECT order_id, started_at IS NOT NULL AS needs_review
+            FROM smoke_web_order_jobs
+            WHERE started_at IS NULL OR started_at < NOW() - INTERVAL '10 minutes'
+            ORDER BY order_id LIMIT 1 FOR UPDATE SKIP LOCKED
+        )
+        UPDATE smoke_web_order_jobs j SET started_at=NOW()
+        FROM candidate c WHERE j.order_id=c.order_id
+        RETURNING j.order_id, j.latitude, j.longitude, j.delivery_district, c.needs_review
+        """
+    )
+    if not job:
+        return False
+    order_id = job["order_id"]
+    if job["needs_review"]:
+        number = await db_pool.fetchval("SELECT order_number FROM orders WHERE id=$1", order_id)
+        await receipt_review_alert(order_id, number)
+    else:
+        point = (job["latitude"], job["longitude"]) if job["latitude"] is not None else None
+        await process_website_order(order_id, point, job["delivery_district"])
+    await db_pool.execute("DELETE FROM smoke_web_order_jobs WHERE order_id=$1", order_id)
+    return True
+
+
+async def website_order_worker() -> None:
+    while True:
+        try:
+            if not await process_next_website_job():
+                await asyncio.sleep(2)
+        except Exception:
+            logger.exception("Website order queue processing failed")
+            await asyncio.sleep(5)
 
 
 async def http_mealpoint_subscription(request: web.Request) -> web.Response:
@@ -7186,6 +7277,7 @@ async def main() -> None:
 
     http_runner = await start_http_server()
     reminder_task = asyncio.create_task(payment_reminder_worker())
+    website_task = asyncio.create_task(website_order_worker())
 
     schedule_restart()
 
@@ -7200,10 +7292,8 @@ async def main() -> None:
 
     finally:
         reminder_task.cancel()
-        try:
-            await reminder_task
-        except asyncio.CancelledError:
-            pass
+        website_task.cancel()
+        await asyncio.gather(reminder_task, website_task, return_exceptions=True)
         await http_runner.cleanup()
         if db_pool:
             await db_pool.close()
