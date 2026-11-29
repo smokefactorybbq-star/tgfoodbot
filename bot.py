@@ -28,6 +28,7 @@ from aiogram import Bot, Dispatcher, types, F
 from aiogram.dispatcher.middlewares.base import BaseMiddleware
 from aiogram.enums import ContentType
 from aiogram.exceptions import (
+    TelegramAPIError,
     TelegramBadRequest,
     TelegramForbiddenError,
     TelegramNetworkError,
@@ -138,8 +139,6 @@ GRAB_RECEIVER_URL = NGROK_PRINTER_BASE_URL
 
 WEBSITE_ORDER_SECRET = os.getenv("WEBSITE_ORDER_SECRET", "").strip()
 MEALPOINT_BOT_SECRET = os.getenv("MEALPOINT_BOT_SECRET", "").strip()
-MEALPOINT_SITE_URL = os.getenv("MEALPOINT_SITE_URL", "https://www.meal-point.com").strip().rstrip("/")
-PICKUP_MONITOR_POINT = os.getenv("PICKUP_MONITOR_POINT", "chalong").strip().lower() or "chalong"
 SCREEN_SERVICE_URL = os.getenv("SCREEN_SERVICE_URL", "https://screegrab-production.up.railway.app").strip().rstrip("/")
 SCREEN_SERVICE_SECRET = os.getenv("SCREEN_SERVICE_SECRET", "").strip()
 GOOGLE_MAPS_API_KEY = (os.getenv("GOOGLE_ROUTES_API_KEY") or os.getenv("GOOGLE_MAPS_API_KEY") or os.getenv("NEXT_PUBLIC_GOOGLE_MAPS_API_KEY") or "").strip()
@@ -177,11 +176,9 @@ waiting_broadcast: set[int] = set()
 # Менеджер вводит курс рублей за 1 бат.
 waiting_rate: set[int] = set()
 
-# Ожидаем от менеджера ручное время поездки для заказов с доставкой.
-# Ключ — message_id вопроса бота менеджеру. Это позволяет корректно
-# обрабатывать несколько заказов подряд через Telegram ForceReply.
-pending_delivery_prompts: dict[int, dict] = {}
-pending_delivery_by_order: dict[str, int] = {}
+# Только заказы, для которых менеджер сам нажал «Установить время».
+# Используется, если Telegram прислал число без reply_to_message.
+selected_delivery_orders: set[str] = set()
 
 
 # Подготовленное сообщение для рассылки.
@@ -206,32 +203,6 @@ BROADCAST_DELAY = 0.06
 
 
 db_pool: asyncpg.Pool | None = None
-
-
-# --------------------------------------------------------------------------
-# MealPoint pickup-point alerts.
-# This state is intentionally isolated from order/mini-app state.
-# It only prevents the same infrastructure alert from being sent repeatedly.
-# --------------------------------------------------------------------------
-PICKUP_ALERT_DEDUP_SECONDS = int(
-    os.getenv(
-        "PICKUP_ALERT_DEDUP_SECONDS",
-        "300",
-    )
-)
-
-pickup_alert_recent: dict[str, float] = {}
-
-# Last heartbeat received from MealPoint pickup infrastructure.
-# This monitor is isolated from orders, mini-app and customer message flows.
-PICKUP_OFFLINE_AFTER_SECONDS = int(
-    os.getenv(
-        "PICKUP_OFFLINE_AFTER_SECONDS",
-        "420",
-    )
-)
-pickup_last_heartbeat: dict[str, float] = {}
-pickup_offline_alerted: set[str] = set()
 
 
 TIMEZONE = ZoneInfo(
@@ -663,6 +634,7 @@ async def init_database() -> None:
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS prep_minutes INTEGER;
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS route_minutes INTEGER;
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS estimated_minutes INTEGER;
+            ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_request_message_id BIGINT;
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_receipt_received_at TIMESTAMPTZ;
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_receipt_file_id TEXT;
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_receipt_type TEXT;
@@ -1254,20 +1226,19 @@ async def calculate_and_store_eta(order_number: str, data: dict, items: list[dic
     point = extract_destination_coordinates(data)
 
     route = 0
-    route_found = fulfillment == "PICKUP"
-    pending_delivery = fulfillment == "DELIVERY"
-    total = prep
 
-    # На кухонный/курьерский экран отправляем именно время готовки.
     await send_order_to_screens(order_number, prep, items, data.get("cutlery"))
 
     if db_pool:
-        await db_pool.execute(
+        # Повторный вызов сайта не должен сбрасывать уже сообщённое клиенту время.
+        row = await db_pool.fetchrow(
             """
             UPDATE orders SET fulfillment_type=$2, customer_latitude=COALESCE($3,customer_latitude),
               customer_longitude=COALESCE($4,customer_longitude), cutlery=COALESCE($5,cutlery),
-              prep_minutes=$6, route_minutes=$7, estimated_minutes=$8
-            WHERE order_number=$1
+              prep_minutes=$6, route_minutes=CASE WHEN $2='PICKUP' THEN 0 ELSE NULL END,
+              estimated_minutes=$6
+            WHERE order_number=$1 AND COALESCE(route_minutes,0)=0
+            RETURNING fulfillment_type, prep_minutes, route_minutes
             """,
             order_number,
             fulfillment,
@@ -1275,23 +1246,30 @@ async def calculate_and_store_eta(order_number: str, data: dict, items: list[dic
             point[1] if point else None,
             data.get("cutlery") if isinstance(data.get("cutlery"), bool) else None,
             prep,
-            0 if fulfillment == "PICKUP" else None,
-            total,
         )
+        if row is None:
+            row = await db_pool.fetchrow(
+                "SELECT fulfillment_type, prep_minutes, route_minutes FROM orders WHERE order_number=$1",
+                order_number,
+            )
+        if row:
+            fulfillment = row["fulfillment_type"]
+            prep = safe_int(row["prep_minutes"], prep)
+            route = safe_int(row["route_minutes"], 0)
 
     return {
         "prep": prep,
         "route": route,
-        "total": total,
+        "total": prep + route,
         "fulfillment": fulfillment,
-        "route_found": route_found,
-        "pending_delivery": pending_delivery,
+        "route_found": fulfillment == "PICKUP" or route > 0,
+        "pending_delivery": fulfillment == "DELIVERY" and route == 0,
     }
 
 
 def eta_customer_line(info: dict) -> str:
     if info.get("fulfillment") == "PICKUP":
-        return f"Расчётное время приготовления: {safe_int(info.get('prep'), 0)} мин."
+        return f"Время приготовления: {safe_int(info.get('prep'), 0)} мин."
 
     if info.get("pending_delivery"):
         return "Время доставки уточняем у менеджера. Я сообщу его отдельным сообщением."
@@ -1305,184 +1283,155 @@ def eta_customer_line(info: dict) -> str:
     return "Время доставки уточняется у менеджера."
 
 
-async def ask_manager_delivery_minutes(
-    order_number: str,
-    telegram_id: int,
-    prep_minutes: int,
-) -> None:
-    """Просит менеджера вручную указать минуты поездки для DELIVERY."""
-    number = safe_str(order_number, "").strip().upper()
-    if not number or not telegram_id:
-        return
-
-    # Не создаём второй вопрос для того же заказа, пока первый ещё ожидает ответ.
-    existing_prompt_id = pending_delivery_by_order.get(number)
-    if existing_prompt_id and existing_prompt_id in pending_delivery_prompts:
-        return
-
-    # Если время уже было сохранено ранее, повторно менеджера не спрашиваем.
-    if db_pool:
-        existing = await db_pool.fetchrow(
+async def ask_manager_delivery_minutes(order_id: int, prep_minutes: int) -> None:
+    async with db_pool.acquire() as conn, conn.transaction():
+        number = await conn.fetchval(
             """
-            SELECT route_minutes, prep_minutes
-            FROM orders
-            WHERE upper(order_number)=$1
-            ORDER BY created_at DESC
-            LIMIT 1
+            SELECT order_number FROM orders
+            WHERE id=$1 AND fulfillment_type='DELIVERY' AND status <> 'cancelled'
+              AND COALESCE(route_minutes,0)=0 AND delivery_request_message_id IS NULL
+            FOR UPDATE
             """,
-            number,
+            order_id,
         )
-        if existing and safe_int(existing["route_minutes"], 0) > 0:
+        if not number:
             return
-        if existing and safe_int(existing["prep_minutes"], 0) > 0:
-            prep_minutes = safe_int(existing["prep_minutes"], prep_minutes)
 
-    prompt = await bot.send_message(
-        ADMIN_CHAT_ID,
-        (
-            f"🚚 Заказ {number}\n"
-            "Сколько времени на доставку?\n"
-            "Ответьте числом, например 20."
-        ),
-        reply_markup=types.ForceReply(
-            selective=True,
-            input_field_placeholder="20",
-        ),
+        kb = InlineKeyboardBuilder()
+        kb.button(text="Установить время", callback_data=f"delivery_time:{order_id}")
+        card = await bot.send_message(
+            ADMIN_CHAT_ID,
+            f"🚚 Укажите время доставки для заказа {number}.",
+            reply_markup=kb.as_markup(),
+        )
+        await conn.execute(
+            """
+            UPDATE orders SET delivery_request_message_id=$2, prep_minutes=COALESCE(prep_minutes,$3)
+            WHERE id=$1
+            """,
+            order_id, card.message_id, prep_minutes,
+        )
+
+
+DELIVERY_INPUT_PREFIX = "Введите время в пути в минутах (от 1 до 240).\nЗаказ "
+
+
+async def prompt_delivery_input(message: types.Message, number: str) -> None:
+    await message.answer(
+        f"{DELIVERY_INPUT_PREFIX}{number}",
+        reply_markup=types.ForceReply(force_reply=True, input_field_placeholder="Например, 20"),
     )
 
-    pending_delivery_prompts[prompt.message_id] = {
-        "order_number": number,
-        "telegram_id": int(telegram_id),
-        "prep_minutes": max(1, safe_int(prep_minutes, 1)),
-    }
-    pending_delivery_by_order[number] = prompt.message_id
+
+@dp.callback_query(F.data.startswith("delivery_time:"))
+async def begin_delivery_input(call: types.CallbackQuery) -> None:
+    if not is_admin(call.from_user.id) or not call.message or call.message.chat.id != ADMIN_CHAT_ID:
+        await call.answer("Недостаточно прав", show_alert=True)
+        return
+
+    order_id = safe_int(call.data.partition(":")[2], 0)
+    number = await db_pool.fetchval(
+        """
+        SELECT order_number FROM orders
+        WHERE id=$1 AND delivery_request_message_id=$2 AND fulfillment_type='DELIVERY'
+          AND status <> 'cancelled' AND COALESCE(route_minutes,0)=0
+        """,
+        order_id, call.message.message_id,
+    )
+    if not number:
+        await call.answer("Для этого заказа ввод времени уже закрыт.", show_alert=True)
+        return
+
+    await call.answer()
+    await prompt_delivery_input(call.message, number)
+    selected_delivery_orders.add(number)
 
 
-async def handle_manager_delivery_minutes_reply(
-    message: types.Message,
-) -> bool:
-    """Обрабатывает ответ менеджера на вопрос «Сколько времени на доставку?»."""
-    if not message.text:
+async def handle_manager_delivery_minutes_reply(message: types.Message) -> bool:
+    if message.chat.id != ADMIN_CHAT_ID or not message.text:
         return False
 
-    info = None
-    prompt_id = None
-
+    minutes = re.fullmatch(
+        r"\s*([0-9]{1,3})\s*(?:мин(?:\.|ут(?:а|ы)?)?)?\s*", message.text or "", re.I
+    )
     reply = message.reply_to_message
     if reply:
-        prompt_id = int(reply.message_id)
-        info = pending_delivery_prompts.get(prompt_id)
+        if not reply.from_user or reply.from_user.id != bot.id:
+            return False
+        # Обрабатываем только ответ на наш вопрос, в том числе после перезапуска.
+        text = reply.text or ""
+        if text.startswith(DELIVERY_INPUT_PREFIX):
+            number = text[len(DELIVERY_INPUT_PREFIX):]
+        else:
+            # Поддерживаем ещё не обработанные вопросы предыдущей версии бота.
+            prompt = re.fullmatch(
+                r"🚚 Заказ (SM-[0-9]+)\nСколько времени на доставку\?\nОтветьте числом, например 20\.",
+                text,
+            )
+            if not prompt:
+                return False
+            number = prompt.group(1)
+    else:
+        if not minutes or not selected_delivery_orders or any(
+            ADMIN_CHAT_ID in state for state in (waiting_rate, waiting_reply, waiting_bonus, waiting_broadcast)
+        ):
+            return False
+        if len(selected_delivery_orders) > 1:
+            await message.answer("Открыто несколько заказов. Ответьте на вопрос с номером нужного заказа.")
+            return True
+        number = next(iter(selected_delivery_orders))
 
-        # После рестарта бота память могла очиститься. Восстанавливаем заказ
-        # по номеру из текста исходного ForceReply-сообщения.
-        if info is None:
-            reply_text = safe_str(reply.text, "")
-            match = re.search(r"\b(SM-[0-9]+)\b", reply_text, flags=re.I)
-            if match and db_pool:
-                number = match.group(1).upper()
-                row = await db_pool.fetchrow(
-                    """
-                    SELECT telegram_id, prep_minutes
-                    FROM orders
-                    WHERE upper(order_number)=$1
-                    ORDER BY created_at DESC
-                    LIMIT 1
-                    """,
-                    number,
-                )
-                if row:
-                    info = {
-                        "order_number": number,
-                        "telegram_id": int(row["telegram_id"]),
-                        "prep_minutes": max(1, safe_int(row["prep_minutes"], 1)),
-                    }
-
-    # ForceReply обычно даёт reply_to_message. Если Telegram-клиент прислал
-    # просто число и ожидается ровно один заказ — тоже принимаем его.
-    if info is None and admin_id_not_waiting_rate(message.from_user.id):
-        live = [
-            (pid, value)
-            for pid, value in pending_delivery_prompts.items()
-            if value
-        ]
-        if len(live) == 1:
-            prompt_id, info = live[0]
-
-    if info is None:
-        return False
-
-    match = re.fullmatch(
-        r"\s*([0-9]{1,3})\s*(?:мин(?:\.|ут(?:а|ы)?)?)?\s*",
-        message.text,
-        flags=re.I,
-    )
-    if not match:
-        await message.answer(
-            "Введите только время доставки в минутах. Например: 20"
-        )
+    delivery_minutes = int(minutes.group(1)) if minutes else 0
+    if not 1 <= delivery_minutes <= 240:
+        await prompt_delivery_input(message, number)
         return True
 
-    delivery_minutes = int(match.group(1))
-    if delivery_minutes < 1 or delivery_minutes > 240:
-        await message.answer(
-            "Введите время доставки от 1 до 240 минут."
-        )
-        return True
-
-    number = safe_str(info.get("order_number"), "").strip().upper()
-    telegram_id = safe_int(info.get("telegram_id"), 0)
-    prep_minutes = max(1, safe_int(info.get("prep_minutes"), 1))
-
-    # Важно: никаких +10 минут к доставке здесь нет.
-    total_minutes = prep_minutes + delivery_minutes
-
-    if db_pool:
-        await db_pool.execute(
-            """
-            UPDATE orders
-            SET route_minutes=$2,
-                estimated_minutes=$3
-            WHERE upper(order_number)=$1
-            """,
-            number,
-            delivery_minutes,
-            total_minutes,
-        )
-
-    if telegram_id:
-        try:
-            await bot.send_message(
-                telegram_id,
-                (
+    try:
+        # Одновременные ответы обрабатываются один раз. При ошибке отправки
+        # транзакция откатится и менеджер сможет повторить ввод.
+        async with db_pool.acquire() as conn, conn.transaction():
+            order = await conn.fetchrow(
+                """
+                UPDATE orders SET route_minutes=$2, estimated_minutes=COALESCE(prep_minutes,1)+$2
+                WHERE order_number=$1 AND fulfillment_type='DELIVERY' AND status <> 'cancelled'
+                  AND COALESCE(route_minutes,0)=0
+                RETURNING telegram_id, prep_minutes, estimated_minutes, delivery_request_message_id
+                """,
+                number, delivery_minutes,
+            )
+            if order:
+                prep = safe_int(order["prep_minutes"], 1)
+                total = order["estimated_minutes"]
+                await bot.send_message(
+                    order["telegram_id"],
                     f"🚚 Заказ {number}\n"
-                    f"Расчётное время доставки: {total_minutes} мин.\n"
-                    f"Готовка: {prep_minutes} мин. + доставка: {delivery_minutes} мин.\n\n"
+                    f"Расчётное время доставки: {total} мин.\n"
+                    f"Время приготовления: {prep} мин.\n"
+                    f"Время в пути: {delivery_minutes} мин.\n\n"
                     "Но мы постараемся как можно быстрее. "
-                    "Как курьер будет выезжать, я вам сообщу."
-                ),
-            )
-        except Exception:
-            logger.exception(
-                "Не удалось отправить клиенту ручной ETA: %s",
-                number,
-            )
+                    "Как курьер будет выезжать, я вам сообщу.",
+                )
+    except (TelegramAPIError, asyncio.TimeoutError):
+        logger.exception("Не удалось отправить клиенту время доставки: %s", number)
+        await message.answer(f"⚠️ Не удалось отправить время клиенту по заказу {number}. Повторите ввод.")
+        await prompt_delivery_input(message, number)
+        return True
 
-    if prompt_id is not None:
-        pending_delivery_prompts.pop(prompt_id, None)
-    pending_delivery_by_order.pop(number, None)
+    selected_delivery_orders.discard(number)
+    if not order:
+        await message.answer(f"Для заказа {number} ввод времени уже закрыт.")
+        return True
 
-    await message.answer(
-        (
-            f"✅ Заказ {number}: время доставки сохранено.\n"
-            f"Готовка {prep_minutes} + доставка {delivery_minutes} = "
-            f"{total_minutes} мин."
-        )
-    )
+    if order["delivery_request_message_id"]:
+        try:
+            await bot.edit_message_text(
+                chat_id=ADMIN_CHAT_ID, message_id=order["delivery_request_message_id"],
+                text=f"✅ Заказ {number}. Время в пути: {delivery_minutes} мин.",
+            )
+        except (TelegramAPIError, asyncio.TimeoutError):
+            logger.warning("Не удалось обновить кнопку заказа %s", number)
+    await message.answer(f"✅ Клиенту отправлено время по заказу {number}: {total} мин.")
     return True
-
-
-def admin_id_not_waiting_rate(admin_id: int) -> bool:
-    return admin_id not in waiting_rate
 
 
 async def latest_pending_promptpay_order(telegram_id: int):
@@ -5310,7 +5259,8 @@ async def cmd_cancel(
 
     admin_id = message.from_user.id
 
-    cancelled = False
+    cancelled = bool(selected_delivery_orders)
+    selected_delivery_orders.clear()
 
     if admin_id in waiting_reply:
         waiting_reply.pop(
@@ -5884,7 +5834,12 @@ async def handle_order(
         eta_info = await calculate_and_store_eta(order_number, data, order_items)
     except Exception:
         logger.exception("ETA/screen automation failed")
-        eta_info = {"prep": preparation_minutes(order_items), "route": 0, "total": preparation_minutes(order_items), "fulfillment": order_fulfillment(data), "route_found": False}
+        fulfillment = order_fulfillment(data)
+        eta_info = {
+            "prep": preparation_minutes(order_items),
+            "fulfillment": fulfillment,
+            "pending_delivery": fulfillment == "DELIVERY",
+        }
 
     # --------------------------------------------------------
     # СООБЩЕНИЕ КЛИЕНТУ
@@ -5954,16 +5909,11 @@ async def handle_order(
         f"{total} ฿"
     )
 
-    await message.answer(
-        client_text,
-        reply_markup=start_keyboard(
-            user
-        ),
-    )
-
-    KEYBOARD_SHOWN_USERS.add(
-        client_id
-    )
+    try:
+        await message.answer(client_text, reply_markup=start_keyboard(user))
+        KEYBOARD_SHOWN_USERS.add(client_id)
+    except (TelegramAPIError, asyncio.TimeoutError):
+        logger.exception("Не удалось отправить клиенту подтверждение заказа %s", order_number)
 
     # --------------------------------------------------------
     # СООБЩЕНИЕ МЕНЕДЖЕРУ
@@ -6068,9 +6018,7 @@ async def handle_order(
     if eta_info.get("pending_delivery"):
         try:
             await ask_manager_delivery_minutes(
-                order_number,
-                client_id,
-                safe_int(eta_info.get("prep"), 1),
+                saved_order_id, safe_int(eta_info.get("prep"), 1),
             )
         except Exception:
             logger.exception(
@@ -7102,9 +7050,7 @@ async def http_website_order(request: web.Request) -> web.Response:
     if eta.get("pending_delivery"):
         try:
             await ask_manager_delivery_minutes(
-                order_number,
-                telegram_id,
-                safe_int(eta.get("prep"), 1),
+                row["id"], safe_int(eta.get("prep"), 1),
             )
         except Exception:
             logger.exception(
@@ -7140,21 +7086,8 @@ async def http_website_order(request: web.Request) -> web.Response:
 async def http_mealpoint_subscription(request: web.Request) -> web.Response:
     if not _secret_ok(request, "X-MealPoint-Secret", MEALPOINT_BOT_SECRET):
         return web.json_response({"ok": False, "error": "UNAUTHORIZED"}, status=401)
-    data=await _json_request(request)
-    code=safe_str(data.get("subscription_code") or data.get("code"), "—")
-    method=normalized_payment(data.get("payment_method") or data.get("payment"))
-    text=("🥗 <b>Новая подписка MealPoint</b>\n"
-          f"Код: <code>{html.escape(code)}</code>\n"
-          f"Клиент: {html.escape(safe_str(data.get('client_name') or data.get('name')))}\n"
-          f"Телефон: {html.escape(safe_str(data.get('client_phone') or data.get('phone')))}\n"
-          f"Оплата: {html.escape(method)}\n"
-          f"Сумма: {safe_int(data.get('total'),0)} ฿\n")
-    if method == "Cash":
-        text += "\n⚠️ Оплата Cash: свяжитесь с клиентом. Подписка не активируется автоматически."
-    else:
-        text += "\n⏳ Ожидается чек. После проверки активируйте подписку в кабинете менеджера."
-    await bot.send_message(ADMIN_CHAT_ID, text, parse_mode="HTML")
-    return web.json_response({"ok":True})
+    # Сайт может продолжать отправлять события. В этом боте они отключены.
+    return web.json_response({"ok": True, "notifications_enabled": False})
 
 
 async def http_mealpoint_receipt(request: web.Request) -> web.Response:
@@ -7168,136 +7101,10 @@ async def http_mealpoint_receipt(request: web.Request) -> web.Response:
         return web.json_response({"ok":False,"error":"INVALID_FILE"},status=400)
     if not content or len(content)>8*1024*1024:
         return web.json_response({"ok":False,"error":"INVALID_FILE_SIZE"},status=400)
-    mime=safe_str(data.get("mime_type"),"application/octet-stream")
-    filename=safe_str(data.get("file_name"),"receipt")[:160]
-    caption=(f"🧾 MealPoint: чек оплаты\nПодписка: {safe_str(data.get('subscription_code'),'—')}\n"
-             f"Клиент: {safe_str(data.get('client_name'))}\nТелефон: {safe_str(data.get('client_phone'))}\n"
-             f"Сумма: {safe_int(data.get('total'),0)} ฿")
-    upload=BufferedInputFile(content, filename=filename)
-    if mime.startswith("image/"):
-        await bot.send_photo(ADMIN_CHAT_ID, upload, caption=caption)
-    else:
-        await bot.send_document(ADMIN_CHAT_ID, upload, caption=caption)
-    return web.json_response({"ok":True})
-
-
-def _pickup_number(value) -> float | None:
-    try:
-        result = float(value)
-        return result if math.isfinite(result) else None
-    except Exception:
-        return None
-
-
-def _pickup_source_label(source: str) -> str:
-    source = safe_str(source, "").strip().lower()
-    labels = {
-        "manager": "менеджером",
-        "user_qr": "клиентом по QR-коду",
-        "user": "клиентом",
-        "esp32": "ESP32",
-        "server": "сервером",
-    }
-    return labels.get(source, source or "—")
-
-
-def build_pickup_event_message(data: dict) -> tuple[str, str]:
-    """Return (dedupe_key, Telegram text) for a MealPoint pickup event."""
-    point_raw = safe_str(data.get("point"), "chalong").strip() or "chalong"
-    point = point_raw.upper()
-    event = safe_str(data.get("event"), "").strip().lower()
-    reason = safe_str(data.get("reason"), "").strip().lower()
-    source = safe_str(data.get("source"), "").strip().lower()
-    last_seen = safe_str(data.get("last_seen") or data.get("lastSeen"), "").strip()
-    temperature = _pickup_number(data.get("temperature"))
-    humidity = _pickup_number(data.get("humidity"))
-
-    temp_line = f"\nТемпература: {temperature:.1f} °C" if temperature is not None else ""
-    humidity_line = f"\nВлажность: {humidity:.1f} %" if humidity is not None else ""
-    last_seen_line = f"\nПоследний сигнал: {last_seen}" if last_seen else ""
-
-    if event in {"offline", "device_offline", "connection_lost"}:
-        text = (
-            f"🔴 MealPoint — {point}\n\n"
-            "Нет связи с ESP32 пункта выдачи."
-            f"{last_seen_line}{temp_line}{humidity_line}"
-        )
-        key = f"{point}:offline"
-
-    elif event in {"online", "connection_restored", "wifi_restored", "wifi_recovered_after_restart"}:
-        text = (
-            f"✅ MealPoint — {point}\n\n"
-            "Связь с ESP32 восстановлена."
-            f"{temp_line}{humidity_line}"
-        )
-        key = f"{point}:online"
-
-    elif event in {"wifi_failed_after_restart", "wifi_not_restored"}:
-        text = (
-            f"🔴 MealPoint — {point}\n\n"
-            "После автоматической перезагрузки ESP32 связь с Wi‑Fi не восстановилась."
-            f"{last_seen_line}"
-        )
-        key = f"{point}:wifi_failed_after_restart"
-
-    elif event == "temperature_high":
-        shown = f"{temperature:.1f} °C" if temperature is not None else "10 °C или выше"
-        text = (
-            f"🌡️🔴 MealPoint — {point}\n\n"
-            f"Высокая температура холодильника: {shown}."
-            f"{humidity_line}\n"
-            "Проверьте холодильник и питание."
-        )
-        key = f"{point}:temperature_high"
-
-    elif event == "temperature_normal":
-        shown = f"{temperature:.1f} °C" if temperature is not None else "в пределах нормы"
-        text = (
-            f"🌡️✅ MealPoint — {point}\n\n"
-            f"Температура нормализовалась: {shown}."
-            f"{humidity_line}"
-        )
-        key = f"{point}:temperature_normal"
-
-    elif event in {"device_boot", "restart_ok", "reboot_ok"}:
-        if reason == "daily_23":
-            detail = "ESP32 успешно перезагрузилась по расписанию в 23:00."
-        elif reason == "wifi_loss":
-            detail = "ESP32 успешно запустилась после перезагрузки из-за потери Wi‑Fi."
-        elif reason:
-            detail = f"ESP32 успешно запустилась. Причина: {reason}."
-        else:
-            detail = "ESP32 успешно запустилась."
-        text = f"🔄✅ MealPoint — {point}\n\n{detail}{temp_line}{humidity_line}"
-        key = f"{point}:device_boot:{reason or 'unknown'}"
-
-    elif event == "door_opened":
-        text = (
-            f"🔓 MealPoint — {point}\n\n"
-            f"Дверь холодильника открыта {_pickup_source_label(source)}."
-        )
-        key = f"{point}:door_opened:{source or 'unknown'}"
-
-    elif event == "door_locked":
-        text = f"🔒 MealPoint — {point}\n\nМагнитный замок закрыт."
-        key = f"{point}:door_locked"
-
-    else:
-        details = safe_str(data.get("message") or data.get("details"), "").strip()
-        text = f"ℹ️ MealPoint — {point}\n\nСобытие: {event or 'unknown'}"
-        if details:
-            text += f"\n{details}"
-        key = f"{point}:{event or 'unknown'}:{reason}"
-
-    return key, text
+    return web.json_response({"ok": True, "notifications_enabled": False})
 
 
 async def http_mealpoint_pickup_event(request: web.Request) -> web.Response:
-    """Receive Chalong/pickup infrastructure events from the MealPoint site.
-
-    This endpoint is deliberately independent from order handlers and mini-app
-    processing. It reuses the existing X-MealPoint-Secret authentication.
-    """
     if not _secret_ok(request, "X-MealPoint-Secret", MEALPOINT_BOT_SECRET):
         return web.json_response({"ok": False, "error": "UNAUTHORIZED"}, status=401)
 
@@ -7311,105 +7118,10 @@ async def http_mealpoint_pickup_event(request: web.Request) -> web.Response:
             status=400,
         )
 
+    result = {"ok": True, "notifications_enabled": False}
     if event == "heartbeat":
-        now = time.monotonic()
-        was_offline = point in pickup_offline_alerted
-        pickup_last_heartbeat[point] = now
-        if was_offline:
-            pickup_offline_alerted.discard(point)
-            try:
-                await bot.send_message(
-                    ADMIN_CHAT_ID,
-                    f"✅ MealPoint — {point.upper()}\n\nСвязь с ESP32 восстановлена.",
-                )
-            except Exception:
-                logger.exception("MealPoint pickup online notification failed: point=%s", point)
-        return web.json_response({"ok": True, "heartbeat": True, "restored": was_offline})
-
-    dedupe_key, text = build_pickup_event_message(data)
-    now = time.monotonic()
-    previous = pickup_alert_recent.get(dedupe_key)
-
-    if previous is not None and now - previous < PICKUP_ALERT_DEDUP_SECONDS:
-        return web.json_response({"ok": True, "duplicate": True})
-
-    try:
-        await bot.send_message(ADMIN_CHAT_ID, text)
-    except Exception:
-        logger.exception(
-            "MealPoint pickup event notify failed: point=%s event=%s",
-            point,
-            event,
-        )
-        return web.json_response({"ok": False, "error": "TELEGRAM_SEND_FAILED"}, status=502)
-
-    pickup_alert_recent[dedupe_key] = now
-    logger.info("MealPoint pickup event sent: point=%s event=%s", point, event)
-    return web.json_response({"ok": True})
-
-
-async def pickup_offline_monitor_worker() -> None:
-    """Check MealPoint server state and notify once if ESP32 stops polling it."""
-    if not MEALPOINT_BOT_SECRET:
-        logger.warning(
-            "Pickup monitor disabled: MEALPOINT_BOT_SECRET is not configured"
-        )
-        return
-
-    point = PICKUP_MONITOR_POINT
-    url = f"{MEALPOINT_SITE_URL}/api/pickup-lock/monitor?point={point}"
-
-    while True:
-        try:
-            timeout = aiohttp.ClientTimeout(total=10)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(
-                    url,
-                    headers={"X-MealPoint-Secret": MEALPOINT_BOT_SECRET},
-                ) as response:
-                    if response.status != 200:
-                        logger.warning(
-                            "Pickup monitor HTTP %s: %s",
-                            response.status,
-                            await response.text(),
-                        )
-                    else:
-                        data = await response.json()
-                        seconds = data.get("secondsSinceLastSeen")
-                        try:
-                            seconds = int(seconds) if seconds is not None else None
-                        except (TypeError, ValueError):
-                            seconds = None
-
-                        is_offline = (
-                            seconds is not None
-                            and seconds >= PICKUP_OFFLINE_AFTER_SECONDS
-                        )
-
-                        if is_offline and point not in pickup_offline_alerted:
-                            pickup_offline_alerted.add(point)
-                            last_seen = safe_str(data.get("lastSeenAt"), "—")
-                            await bot.send_message(
-                                ADMIN_CHAT_ID,
-                                (
-                                    f"🔴 MealPoint — {point.upper()}\n\n"
-                                    "Нет связи с ESP32 пункта выдачи.\n"
-                                    f"Последний сигнал: {last_seen}\n"
-                                    f"Связь отсутствует более {PICKUP_OFFLINE_AFTER_SECONDS // 60} минут."
-                                ),
-                            )
-                        elif not is_offline and seconds is not None and point in pickup_offline_alerted:
-                            pickup_offline_alerted.discard(point)
-                            await bot.send_message(
-                                ADMIN_CHAT_ID,
-                                f"✅ MealPoint — {point.upper()}\n\nСвязь с ESP32 восстановлена.",
-                            )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("MealPoint pickup offline monitor error")
-
-        await asyncio.sleep(60)
+        result.update(heartbeat=True, restored=False)
+    return web.json_response(result)
 
 
 async def start_http_server() -> web.AppRunner:
@@ -7458,7 +7170,6 @@ async def main() -> None:
 
     http_runner = await start_http_server()
     reminder_task = asyncio.create_task(payment_reminder_worker())
-    pickup_monitor_task = asyncio.create_task(pickup_offline_monitor_worker())
 
     schedule_restart()
 
@@ -7473,13 +7184,8 @@ async def main() -> None:
 
     finally:
         reminder_task.cancel()
-        pickup_monitor_task.cancel()
         try:
             await reminder_task
-        except asyncio.CancelledError:
-            pass
-        try:
-            await pickup_monitor_task
         except asyncio.CancelledError:
             pass
         await http_runner.cleanup()
