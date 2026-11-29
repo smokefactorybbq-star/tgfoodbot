@@ -635,6 +635,7 @@ async def init_database() -> None:
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS route_minutes INTEGER;
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS estimated_minutes INTEGER;
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_request_message_id BIGINT;
+            ALTER TABLE orders ADD COLUMN IF NOT EXISTS guest_contact TEXT;
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_receipt_received_at TIMESTAMPTZ;
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_receipt_file_id TEXT;
             ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_receipt_type TEXT;
@@ -1395,22 +1396,28 @@ async def handle_manager_delivery_minutes_reply(message: types.Message) -> bool:
                 UPDATE orders SET route_minutes=$2, estimated_minutes=COALESCE(prep_minutes,1)+$2
                 WHERE order_number=$1 AND fulfillment_type='DELIVERY' AND status <> 'cancelled'
                   AND COALESCE(route_minutes,0)=0
-                RETURNING telegram_id, prep_minutes, estimated_minutes, delivery_request_message_id
+                RETURNING telegram_id, guest_contact, prep_minutes, estimated_minutes, delivery_request_message_id
                 """,
                 number, delivery_minutes,
             )
             if order:
                 prep = safe_int(order["prep_minutes"], 1)
                 total = order["estimated_minutes"]
-                await bot.send_message(
-                    order["telegram_id"],
+                customer_text = (
                     f"🚚 Заказ {number}\n"
                     f"Расчётное время доставки: {total} мин.\n"
                     f"Время приготовления: {prep} мин.\n"
                     f"Время в пути: {delivery_minutes} мин.\n\n"
                     "Но мы постараемся как можно быстрее. "
-                    "Как курьер будет выезжать, я вам сообщу.",
+                    "Как курьер будет выезжать, я вам сообщу."
                 )
+                if order["telegram_id"] is not None:
+                    await bot.send_message(order["telegram_id"], customer_text)
+                else:
+                    await message.answer(
+                        f"Гостевой заказ. Передайте время клиенту в WhatsApp или Telegram: {order['guest_contact']}\n\n"
+                        + customer_text
+                    )
     except (TelegramAPIError, asyncio.TimeoutError):
         logger.exception("Не удалось отправить клиенту время доставки: %s", number)
         await message.answer(f"⚠️ Не удалось отправить время клиенту по заказу {number}. Повторите ввод.")
@@ -1430,7 +1437,8 @@ async def handle_manager_delivery_minutes_reply(message: types.Message) -> bool:
             )
         except (TelegramAPIError, asyncio.TimeoutError):
             logger.warning("Не удалось обновить кнопку заказа %s", number)
-    await message.answer(f"✅ Клиенту отправлено время по заказу {number}: {total} мин.")
+    if order["telegram_id"] is not None:
+        await message.answer(f"✅ Клиенту отправлено время по заказу {number}: {total} мин.")
     return True
 
 
@@ -1460,7 +1468,7 @@ async def payment_reminder_worker() -> None:
             rows = await db_pool.fetch(
                 """
                 SELECT id,order_number,telegram_id FROM orders
-                WHERE payment_receipt_received_at IS NULL
+                WHERE telegram_id IS NOT NULL AND payment_receipt_received_at IS NULL
                   AND payment_reminder_sent_at IS NULL
                   AND created_at <= NOW() - INTERVAL '5 minutes'
                   AND created_at >= NOW() - INTERVAL '2 hours'
@@ -2004,17 +2012,18 @@ def build_admin_kb_full(
 
 
 def build_admin_kb_safe(
-    client_id: int,
+    client_id: int | None,
     order_id: int,
 ) -> types.InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
 
-    kb.button(
-        text="✍️ Написать клиенту",
-        callback_data=(
-            f"write_client:{client_id}"
-        ),
-    )
+    if client_id is not None:
+        kb.button(
+            text="✍️ Написать клиенту",
+            callback_data=(
+                f"write_client:{client_id}"
+            ),
+        )
 
     kb.button(
         text="🧾 Отправить чек",
@@ -2083,7 +2092,7 @@ def build_keyboard_update_confirm(
 
 async def send_order_to_admin(
     admin_text_html: str,
-    client_id: int,
+    client_id: int | None,
     order_id: int,
 ) -> None:
     try:
@@ -2092,10 +2101,8 @@ async def send_order_to_admin(
             admin_text_html,
             parse_mode="HTML",
             reply_markup=(
-                build_admin_kb_full(
-                    client_id,
-                    order_id,
-                )
+                build_admin_kb_full(client_id, order_id) if client_id is not None
+                else build_admin_kb_safe(None, order_id)
             ),
         )
 
@@ -7013,10 +7020,16 @@ async def http_website_order(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": "UNAUTHORIZED"}, status=401)
     data = await _json_request(request)
     order_number = safe_str(data.get("order_number") or data.get("orderNumber"), "").strip().upper()
-    telegram_id = safe_int(data.get("telegram_id"), 0)
-    if not order_number or not telegram_id or not db_pool:
+    raw_id = data.get("telegram_id")
+    telegram_id = safe_int(raw_id, 0) if raw_id is not None else None
+    if not order_number or telegram_id == 0 or not db_pool:
         return web.json_response({"ok": False, "error": "INVALID_ORDER"}, status=400)
-    row = await db_pool.fetchrow("SELECT id,total FROM orders WHERE order_number=$1 AND telegram_id=$2 LIMIT 1", order_number, telegram_id)
+    row = await db_pool.fetchrow(
+        """SELECT id, total, guest_contact FROM orders WHERE order_number=$1
+           AND telegram_id IS NOT DISTINCT FROM $2::bigint
+           AND (telegram_id IS NOT NULL OR guest_contact IS NOT NULL) LIMIT 1""",
+        order_number, telegram_id,
+    )
     if not row:
         return web.json_response({"ok": False, "error": "ORDER_NOT_FOUND"}, status=404)
     items_raw = data.get("items") or []
@@ -7026,10 +7039,11 @@ async def http_website_order(request: web.Request) -> web.Response:
             if isinstance(x, dict):
                 items.append({"name": safe_str(x.get("name")), "qty": max(1,safe_int(x.get("qty"),1)), "price": max(0,safe_int(x.get("price"),0)), "img": safe_str(x.get("img"))})
     eta = await calculate_and_store_eta(order_number, data, items)
-    try:
-        await bot.send_message(telegram_id, f"📦 Ваш заказ {order_number} принят и уже готовится!\n{eta_customer_line(eta)}")
-    except Exception:
-        logger.exception("Website order customer notify failed")
+    if telegram_id is not None:
+        try:
+            await bot.send_message(telegram_id, f"📦 Ваш заказ {order_number} принят и уже готовится!\n{eta_customer_line(eta)}")
+        except Exception:
+            logger.exception("Website order customer notify failed")
     customer_name=safe_str(data.get("name"), "")
     phone=safe_str(data.get("phone"), "")
     address=safe_str(data.get("address"), "")
@@ -7042,6 +7056,8 @@ async def http_website_order(request: web.Request) -> web.Response:
                 f"• Готовка: {safe_int(eta.get('prep'),0)} мин\n"
                 + ("• Доставка: ожидает ответа менеджера\n" if eta.get("pending_delivery") else "") +
                 f"\n🍽 <b>Состав:</b>\n{html.escape(item_lines)}\n\n💰 <b>Итого:</b> {total} ฿")
+    if telegram_id is None:
+        admin_text += f"\nWhatsApp / Telegram гостя: {html.escape(row['guest_contact'])}"
     try:
         await send_order_to_admin(admin_text, telegram_id, int(row["id"]))
     except Exception:
