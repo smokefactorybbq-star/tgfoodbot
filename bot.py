@@ -38,6 +38,8 @@ from aiogram.filters import Command
 from aiogram.types import BufferedInputFile
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+from mealpoint_receipt_relay import register_mealpoint_receipts
+
 
 # ============================================================================
 # ЛОГИРОВАНИЕ
@@ -7233,6 +7235,7 @@ async def http_mealpoint_pickup_event(request: web.Request) -> web.Response:
 
 async def start_http_server() -> web.AppRunner:
     app=web.Application(client_max_size=10*1024*1024)
+    register_mealpoint_receipts(app)
     app.router.add_get("/health", http_health)
     app.router.add_post("/website-order", http_website_order)
     app.router.add_post("/mealpoint/subscription", http_mealpoint_subscription)
